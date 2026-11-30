@@ -54,20 +54,28 @@ bool FYUFSExposureDemoTimingTest::RunTest(const FString&)
 	TestFalse(TEXT("Crawl is not an elapsed-time shortcut"), Demo->IsCrawling());
 	Advance(Demo, O, .2f);
 	TestTrue(TEXT("Full-density demonstration exposure reaches crawl at about 25s"), Demo->IsCrawling());
-	Advance(Demo, O, 12.6f);
-	TestTrue(TEXT("Continued full-density exposure reaches incapacitation at about 37.5s"), Demo->IsIncapacitated());
+	Advance(Demo, O, 6.f);
+	TestTrue(TEXT("Below the new threshold an exposed NPC is still able to crawl"), Demo->IsCrawling());
+	Advance(Demo, O, .3f);
+	TestTrue(TEXT("Continued full-density exposure reaches incapacitation at about 31.25s"), Demo->IsIncapacitated());
 	auto* Half = Mind(1); O.SmokeDensityAtSelf = .5f;
 	Advance(Half, O, 25.1f);
 	TestFalse(TEXT("Half density does not use the same fixed timer"), Half->IsCrawling());
 	Advance(Half, O, 25.1f);
 	TestTrue(TEXT("Half density takes about twice as long"), Half->IsCrawling());
+	Advance(Half, O, 12.2f);
+	TestFalse(TEXT("Half density has not reached the threshold at 62.4s"), Half->IsIncapacitated());
+	Advance(Half, O, .3f);
+	TestTrue(TEXT("Half density reaches incapacitation at about 62.5s"), Half->IsIncapacitated());
 	auto* Legacy = Mind(1); Legacy->Config->SmokeExposureTimeScale = 1.f; O.SmokeDensityAtSelf = 1.f;
 	Advance(Legacy, O, 37.7f);
-	TestFalse(TEXT("Scale 1 restores the earlier exposure duration"), Legacy->IsCrawling());
+	TestFalse(TEXT("Scale 1 accumulates exposure more slowly"), Legacy->IsCrawling());
 	Advance(Legacy, O, 37.5f);
 	TestTrue(TEXT("Legacy crawl is still about 75s"), Legacy->IsCrawling());
-	Advance(Legacy, O, 37.5f);
-	TestTrue(TEXT("Legacy incapacitation is still about 112.5s"), Legacy->IsIncapacitated());
+	Advance(Legacy, O, 18.4f);
+	TestTrue(TEXT("At scale 1 the NPC can still crawl just below the threshold"), Legacy->IsCrawling());
+	Advance(Legacy, O, .3f);
+	TestTrue(TEXT("At scale 1 incapacitation takes about 93.75s"), Legacy->IsIncapacitated());
 	auto* Fresh = Mind(1); O.SmokeDensityAtSelf = 0.f;
 	Advance(Fresh, O, 60.f);
 	TestEqual(TEXT("A smoke-free NPC never accumulates demo exposure"), Fresh->GetSmokeExposure(), 0.f);
@@ -102,6 +110,71 @@ bool FYUFSIndividualEvidenceTest::RunTest(const FString&)
 	TestEqual(TEXT("Existing model input width is preserved"),Features.Num(),FYUFSNPCObservation::FeatureCount);
 	return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FYUFSEvacuationDecisionTempoTest,"YUFS.NPC.Individual.EvacuationTempo.CueConfirmationAndPreparation",
+	EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FYUFSEvacuationDecisionTempoTest::RunTest(const FString&)
+{
+	FYUFSNPCObservation O;
+	O.SmokeInFrontNormalized=.65f;
+	auto* Faster=Mind(12); auto* Baseline=Mind(12);
+	Baseline->Config->EvacuationDecisionTimeScale=1.f;
+	Advance(Faster,O,.4f); Advance(Baseline,O,.4f);
+	TestEqual(TEXT("Strong visible smoke is confirmed in about 0.4s"),Faster->GetCurrentState(),EYUFSBehaviorState::Evacuating);
+	TestFalse(TEXT("The same seed at the old pace is still evaluating the cue"),Baseline->HasCommittedToEvacuation());
+	TestEqual(TEXT("Faster appraisal does not create exposure from visible smoke"),Faster->GetSmokeExposure(),0.f);
+	Advance(Baseline,O,.3f);
+	TestTrue(TEXT("Both settings eventually make the same decision"),Baseline->HasCommittedToEvacuation());
+
+	auto MeasureAlarm=[](float Scale)
+	{
+		auto* S=Mind(37);
+		S->Config->EvacuationDecisionTimeScale=Scale;
+		S->Config->EarlyAlarmResponseFraction=1.f;
+		S->InitializePersonality(37);
+		FYUFSNPCObservation Alarm; Alarm.bAlarmSounding=true;
+		int32 CommitTicks=0, PrepareTicks=0;
+		while (!S->HasCommittedToEvacuation() && CommitTicks<100) { Advance(S,Alarm,.1f); ++CommitTicks; }
+		while (S->GetCurrentState()==EYUFSBehaviorState::Preparing && PrepareTicks<100) { Advance(S,Alarm,.1f); ++PrepareTicks; }
+		return FIntPoint(CommitTicks,PrepareTicks);
+	};
+	const FIntPoint New=MeasureAlarm(.65f), Old=MeasureAlarm(1.f);
+	TestTrue(TEXT("An identical trusting NPC commits earlier but not immediately"),New.X>1 && New.X<Old.X && Old.X<100);
+	TestTrue(TEXT("Preparing has the same non-zero duration at either judgment speed"),New.Y>0 && New.Y==Old.Y);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FYUFSEvacuationTravelTempoTest,"YUFS.NPC.Individual.EvacuationTempo.TravelOnly",
+	EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FYUFSEvacuationTravelTempoTest::RunTest(const FString&)
+{
+	UWorld* World=UWorld::CreateWorld(EWorldType::Game,false);
+	auto* Npc=World->SpawnActor<AYUFSEvacuationNPC>();
+	auto* State=Npc->GetBehaviorStateMachine();
+	State->Config=NewObject<UYUFSBehaviorConfig>(State);
+	Npc->SetMovementSpeed(300.f);
+	const float Normal=Npc->GetDesiredWalkingSpeed();
+	FYUFSNPCObservation O; O.NearbyHeat=.9f;
+	State->TickStateMachine(.1f,O);
+	const float TunedSpeed=Npc->GetDesiredWalkingSpeed();
+	State->Config->EvacuationTravelSpeedScale=1.f;
+	const float Baseline=Npc->GetDesiredWalkingSpeed();
+	TestTrue(TEXT("Ordinary movement gets no pace boost"),FMath::IsNearlyEqual(Normal,Baseline));
+	TestTrue(TEXT("Unrestricted evacuation keeps a default 5% boost"),FMath::IsNearlyEqual(TunedSpeed,1.05f*Baseline));
+	State->Config->EvacuationTravelSpeedScale=1.25f;
+	const float PreviousSpeed=Npc->GetDesiredWalkingSpeed();
+	TestTrue(TEXT("The tuned pace is 16% slower than the previous evacuation pace"),FMath::IsNearlyEqual(TunedSpeed,.84f*PreviousSpeed));
+	State->Config->EvacuationTravelSpeedScale=1.05f;
+	O.SmokeDensityAtSelf=1.f;
+	State->TickStateMachine(26.f,O);
+	TestTrue(TEXT("Crawl does not inherit the running boost"),State->IsCrawling());
+	TestEqual(TEXT("Crawl speed stays capped"),Npc->GetDesiredWalkingSpeed(),State->Config->CrawlSpeed);
+	State->TickStateMachine(14.f,O);
+	TestEqual(TEXT("An incapacitated NPC cannot move"),Npc->GetDesiredWalkingSpeed(),0.f);
+	World->DestroyWorld(false);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FYUFSTrafficOrderTest,"YUFS.NPC.Navigation.Traffic.StableYieldAndFloors",
 	EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FYUFSTrafficOrderTest::RunTest(const FString&)

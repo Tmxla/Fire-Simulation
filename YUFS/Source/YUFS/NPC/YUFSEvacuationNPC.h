@@ -31,7 +31,19 @@ class UYUFSNpcEnvironmentInteraction;
 class UYUFSNpcSuppressionComponent;
 class UYUFSNPCPerceptionComponent;
 class UYUFSExitKnowledgeComponent;
+class AYUFSBelongingsProp;
 class AYUFSSimulationController;
+class AYUFSEmergencyCommSystem;
+struct FYUFSHazardSnapshot;
+
+struct FYUFSFireAwarenessAudit
+{
+	FName FirstCue;
+	float FirstCueAt = -1.f;
+	float FirstCorroborationAt = -1.f;
+	float CommittedAt = -1.f;
+	float FirstEvacMovementAt = -1.f;
+};
 
 UCLASS()
 class YUFS_API AYUFSEvacuationNPC : public ACharacter
@@ -137,9 +149,12 @@ public:
 	TArray<FVector> GetPersonallyKnownExitLocations() const;
 	// 같은 회차 시드와 StableNPCId에는 같은 대기 시간/산책 목적지 순서를 만든다.
 	void InitializeEverydayBehaviorForRun(int32 RunSeed);
+	void AdvanceEverydaySimulation(float StepSeconds);
 	// Combine project and authored NPC seeds without overwriting either setting.
 	void InitializeForRun(int32 RunSeed);
 	bool IsInteractionHoldingPosition() const;
+	bool IsReturningForBelongings() const;
+	bool IsPickingUpBelongings() const;
 
 	UYUFSLocalMovementComponent* GetLocalMovement() const { return LocalMovement; }
 	// ── 컴포넌트 접근자 ────────────────────────────────────────────────
@@ -175,6 +190,7 @@ public:
 
 	// ── 통신 상태 접근자 ──────────────────────────────────────────────
 	bool    IsAlarmSounding()           const { return bAlarmSounding; }
+	const FYUFSFireAwarenessAudit& GetFireAwarenessAudit() const { return FireAwarenessAudit; }
 	bool    HasReceivedStaffGuidance()  const { return bReceivedStaffGuidance; }
 	bool    HasReceivedPreRecordedMsg() const { return bReceivedPreRecordedMsg; }
 	bool    HasReceivedLiveAnnouncement()const{ return bReceivedLiveAnnouncement; }
@@ -184,7 +200,8 @@ public:
 	const FYUFSNPCObservation& GetLastObservation() const { return LiveObservation; }
 	EYUFSAction GetLastAction() const { return CurrentAction; }
 	EYUFSAction GetDisplayedAction() const { return bTimelinePlaybackMode && bHasTimelinePlaybackSnapshot
-		? TimelinePlaybackSnapshot.DisplayAction : (bActionAnimationPreviewActive ? PreviewAction : CurrentAction); }
+		? TimelinePlaybackSnapshot.DisplayAction : (bActionAnimationPreviewActive ? PreviewAction
+			: IsPickingUpBelongings() ? EYUFSAction::GatherBelongings : CurrentAction); }
 	bool IsActionAnimationPreviewActive() const { return bActionAnimationPreviewActive; }
 	FString GetCurrentActionAnimationName() const;
 	// Read-only, on-demand audit. Path maxima are deliberately separate from cached perception.
@@ -250,6 +267,12 @@ private:
 	// ── 통신 상태 ─────────────────────────────────────────────────────
 	UPROPERTY(VisibleAnywhere)
 	bool bAlarmSounding = false;
+	TWeakObjectPtr<AYUFSEmergencyCommSystem> EmergencyCommSource;
+	bool bObservedPersistentAlarm = false;
+	FYUFSFireAwarenessAudit FireAwarenessAudit;
+	void RefreshAlarmAudibility();
+	void UpdateFireAwarenessAudit();
+	friend struct FYUFSAlarmAwarenessTestAccess;
 	UPROPERTY()
 	bool bReceivedPreRecordedMsg = false;
 	UPROPERTY()
@@ -261,6 +284,13 @@ private:
 	bool bHasStaffGuidedExit=false;
 
 	FVector SpawnLocation = FVector::ZeroVector;
+
+	// Own only the movement hold installed before Start; roaming is optional.
+	void SetPreStartMovementHeld(bool bHeld);
+	bool bPreStartMovementHeld = false;
+	TEnumAsByte<EMovementMode> MovementModeBeforeStart = MOVE_Walking;
+	uint8 CustomMovementModeBeforeStart = 0;
+	float WalkSpeedBeforeStart = 300.f;
 
 	// ── 타임라인 관찰 모드 ─────────────────────────────────────────────
 	bool bTimelinePlaybackMode = false;
@@ -319,6 +349,8 @@ private:
 	mutable TArray<FVector> PreferredRetreatPath;
 	mutable float PreferredRetreatExpiresAt = 0.f;
 	mutable TMap<FVector, float> FailedExitUntil;
+	mutable TMap<FVector, FVector> DisconnectedExitOrigins;
+	bool IsExitRetryDeferred(FVector Exit, float Now) const;
 	mutable uint32 LastRecordedNavigationFailure = MAX_uint32;
 	bool TryGetPreferredRetreat(FVector& OutExit) const;
 	void RememberFailedExit() const;
@@ -335,7 +367,23 @@ private:
 	bool bOptionalInteractionSelected = false;
 	bool bInteractionHoldingPosition = false;
 	float PeerGuidanceSecondsRemaining = 0.f;
-	void UpdateNavigationMovement(const FVector& Target, float DeltaTime, float SpeedCap = 0.f, bool bAllowOrigin=false);
+	enum class EBelongingsReturn : uint8 { Done, Candidate, Returning, PickingUp };
+	EBelongingsReturn BelongingsReturn = EBelongingsReturn::Done;
+	FVector BelongingsReturnTarget = FVector::ZeroVector;
+	float BelongingsReturnRemaining = 0.f;
+	float BelongingsPathSafetyCountdown = 0.f;
+	float BelongingsPickupElapsed = 0.f;
+	TWeakObjectPtr<AYUFSBelongingsProp> PersonalBag;
+	FVector PersonalBagFloor = FVector::ZeroVector;
+	bool bCarryingPersonalBag = false;
+	void ResetPersonalBag(bool bCandidate);
+	void ApplyPersonalBagVisual(bool bExists, bool bCarried, FVector Floor, bool bVisible);
+	void EvaluateBelongingsReturn(const FYUFSNPCObservation& Observation, float DeltaTime);
+	bool DriveBelongingsReturn(float DeltaTime);
+	bool IsBelongingsRouteAcceptable(const TArray<FVector>& Path) const;
+	void FinishBelongingsReturn(FName Reason);
+	friend struct FYUFSBelongingsReturnTestAccess;
+	void UpdateNavigationMovement(const FVector& Target, float DeltaTime, float SpeedCap = 0.f, bool bAllowOrigin=false, bool bEvacuationRoute=false);
 
 	// ── 액션 실행 상태 (구 BT 노드 메모리 대체) ───────────────────────
 	EYUFSAction CurrentAction            = EYUFSAction::Idle;
@@ -349,6 +397,13 @@ private:
 	EYUFSAction PreviewAction            = EYUFSAction::Idle;
 
 	FRandomStream EverydayRandomStream;
+	TArray<FVector> EverydayPath;
+	int32 EverydayWaypoint = 0;
+	bool bEverydayOwnsMovement = false;
+	bool bEverydaySavedMovementTick = true;
+	bool bEverydaySavedAvoidance = false;
+	void AcquireEverydayMovement();
+	void ReleaseEverydayMovement();
 	FVector EverydayRoamOrigin = FVector::ZeroVector;
 	FVector EverydayDestination = FVector::ZeroVector;
 	float EverydayActivityTimer = 0.f;
@@ -386,7 +441,9 @@ private:
 	void ExecuteCurrentAction(float DeltaTime);
 	FVector ChooseKnownExit() const;
 	bool TryChooseKnownExit(FVector& Out) const;
+	float GetEvacuationTravelSpeedScale() const;
 	bool TryResolveNavigationTarget(EYUFSAction Action,FVector& Out) const;
+	bool TryPreferNearbyExit(const FYUFSHazardSnapshot& Snapshot, bool bHasTarget, FVector& InOutTarget) const;
 	FVector ResolveNavigationTarget(EYUFSAction Action) const;
 	static bool IsNavigationAction(EYUFSAction Action);
 };

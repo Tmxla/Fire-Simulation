@@ -2,6 +2,7 @@
 #include "Blueprint/WidgetBlueprintLibrary.h"
 
 #include "Blueprint/UserWidget.h"
+#include "Camera/CameraActor.h"
 #include "Simulation/YUFSGameInstance.h"
 #include "Debug/YUFSInteractionPreview.h"
 #include "Simulation/YUFSTimelineRecorder.h"
@@ -11,6 +12,7 @@
 #include "Fire/YUFSBinaryManager.h"
 #include "Fire/YUFSHeterogeneousVolume.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "Level/YUFSLevelDataManager.h"
 #include "NPC/YUFSEvacuationNPC.h"
@@ -18,6 +20,16 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/PackageName.h"
+#include "Materials/MaterialInterface.h"
+#include "SparseVolumeTexture/SparseVolumeTexture.h"
+
+namespace
+{
+FName FireCameraTag(int32 OptionIndex)
+{
+	return FName(*FString::Printf(TEXT("FireZoneCamera_%d"), OptionIndex + 1));
+}
+}
 
 AYUFSSimulationController::AYUFSSimulationController()
 {
@@ -141,8 +153,7 @@ void AYUFSSimulationController::Tick(float DeltaTime)
 		if (TimelineRecorder)
 		{
 			TimelineRecorder->TickReview(DeltaTime, RegisteredNPCs);
-			LiveEvacuatedCount = TimelineRecorder->GetCurrentEvacuatedCount();
-			LiveIncapacitatedCount = TimelineRecorder->GetCurrentIncapacitatedCount();
+			// GetDisplayStats reads the historical frame; live totals stay final.
 		}
 		return;
 	}
@@ -155,6 +166,22 @@ void AYUFSSimulationController::Tick(float DeltaTime)
 	if (bIsPaused) return;
 	if (CurrentPhase == ESimPhase::Completed) return;
 
+	// Advance the whole crowd one step at a time, never one frame per resident.
+	// Preserve the remainder even on slow frames; dropping steps changes the walk.
+	constexpr double EverydayStep = 1.0 / 60.0;
+	TArray<AYUFSEvacuationNPC*> EverydayNPCs;
+	for (auto* NPC : RegisteredNPCs) if (IsValid(NPC)) EverydayNPCs.Add(NPC);
+	EverydayNPCs.Sort([](const AYUFSEvacuationNPC& A, const AYUFSEvacuationNPC& B)
+	{
+		return A.GetStableNPCId() < B.GetStableNPCId();
+	});
+	EverydayStepAccumulator += DeltaTime;
+	while (EverydayStepAccumulator + 1.e-8 >= EverydayStep)
+	{
+		for (auto* NPC : EverydayNPCs)
+			if (IsValid(NPC)) NPC->AdvanceEverydaySimulation(static_cast<float>(EverydayStep));
+		EverydayStepAccumulator -= EverydayStep;
+	}
 	ElapsedSimTime += DeltaTime;
 
 	if (CurrentPhase == ESimPhase::FireStartDelay)
@@ -202,6 +229,7 @@ void AYUFSSimulationController::StartSimulation()
 	ElapsedSimTime = 0.f;
 	FirePhaseTimer = 0.f;
 	bAlarmFired = false;
+	if (IsValid(CommSystem)) CommSystem->DeactivateAlarm();
 	bPreRecordedMsgFired = false;
 	bLiveAnnouncementFired = false;
 	bStaffGuidanceFired = false;
@@ -321,6 +349,7 @@ void AYUFSSimulationController::StopAndResetSimulation()
 {
 	UE_LOG(LogTemp, Log, TEXT("[YUFS] Simulation STOPPED. Reloading level..."));
 	StopNPCActionAnimationShowcase();
+	if (IsValid(CommSystem)) CommSystem->DeactivateAlarm();
 
 	// 회차가 실제로 진행 중일 때(화재 대기/진행)만 중단 시점 기준으로 결과를 저장합니다.
 	// Completed/TimelineReview는 FinalizeRun()/EnterTimelineReviewMode()에서 이미 저장했으므로
@@ -358,7 +387,11 @@ void AYUFSSimulationController::SelectFireOption(int32 OptionIndex)
 		return;
 	}
 
+	APlayerController* Player = GetWorld()->GetFirstPlayerController();
+	const AActor* PreviousView = Player ? Player->GetViewTarget() : nullptr;
+	const bool bWasViewingFire = PreviousView && PreviousView->ActorHasTag(FireCameraTag(CurrentFireOptionIndex));
 	ApplyFireOption(OptionIndex);
+	if (bWasViewingFire) ShowSimulationCamera(Player, true);
 
 	UE_LOG(LogTemp, Warning, TEXT("[YUFS] 화재 전환 → [%d] %s"), OptionIndex, *FireOptions[OptionIndex].DisplayName);
 }
@@ -366,6 +399,34 @@ void AYUFSSimulationController::SelectFireOption(int32 OptionIndex)
 void AYUFSSimulationController::SelectFireScenario(EFireScenario NewScenario)
 {
 	SelectFireOption(NewScenario == EFireScenario::ScenarioA ? 0 : 1);
+}
+
+void AYUFSSimulationController::ShowSimulationCamera(APlayerController* Player, bool bFireZone) const
+{
+	if (!GetWorld()) return;
+	if (!Player) Player = GetWorld()->GetFirstPlayerController();
+	if (!Player) return;
+
+	const FName LegacyTag = bFireZone ? FName(TEXT("FireZoneCamera")) : FName(TEXT("OverviewCamera"));
+	const FName TargetTag = bFireZone ? FireCameraTag(CurrentFireOptionIndex) : LegacyTag;
+	ACameraActor* LegacyCamera = nullptr;
+	for (TActorIterator<ACameraActor> It(GetWorld()); It; ++It)
+	{
+		if (It->ActorHasTag(TargetTag))
+		{
+			Player->SetViewTargetWithBlend(*It, 0.5f);
+			return;
+		}
+		if (bFireZone && It->ActorHasTag(LegacyTag)) LegacyCamera = *It;
+	}
+	if (LegacyCamera)
+	{
+		Player->SetViewTargetWithBlend(LegacyCamera, 0.5f);
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[YUFS] Camera tag %s not found."), *TargetTag.ToString());
+	}
 }
 
 TArray<FString> AYUFSSimulationController::GetFireOptionNames() const
@@ -498,6 +559,26 @@ void AYUFSSimulationController::ApplyFireOption(int32 OptionIndex)
 		HeterogeneousVolume->SetFireMaterial(Option.FireMaterial);
 		HeterogeneousVolume->SetIgnitionMetadataFile(Option.IgnitionMetadataFile);
 		HeterogeneousVolume->ResetFire();
+		// Bind the selected dataset's valid frame range as well as its coordinates.
+		// New exports can have different sequence lengths; a stale map-wide count
+		// would let timeline seeks leave the SVT and invalidate NPC sampling.
+		if (Option.bUseSparseVolumeTextureCoordinates && Option.FireMaterial)
+		{
+			TArray<FMaterialParameterInfo> Parameters;
+			TArray<FGuid> Ids;
+			Option.FireMaterial->GetAllSparseVolumeTextureParameterInfo(Parameters, Ids);
+			for (const FMaterialParameterInfo& Parameter : Parameters)
+			{
+				USparseVolumeTexture* Texture = nullptr;
+				if (Option.FireMaterial->GetSparseVolumeTextureParameterValue(Parameter, Texture)
+					&& Texture && Texture->GetNumFrames() > 0)
+				{
+					HeterogeneousVolume->TotalFrameCount = Texture->GetNumFrames();
+					HeterogeneousVolume->SetFrame(0);
+					break;
+				}
+			}
+		}
 	}
 
 	if (BinaryManager && HeterogeneousVolume)
@@ -568,6 +649,10 @@ void AYUFSSimulationController::ApplyHazardGridAnchor()
 
 void AYUFSSimulationController::SetPhase(ESimPhase NewPhase)
 {
+	if (NewPhase != ESimPhase::FireActive && IsValid(CommSystem))
+	{
+		CommSystem->DeactivateAlarm();
+	}
 	if (CurrentPhase == NewPhase) return;
 	CurrentPhase = NewPhase;
 	OnPhaseChanged.Broadcast(NewPhase);
@@ -614,7 +699,7 @@ void AYUFSSimulationController::TickFireActivePhase(float DeltaTime)
 	const float FireElapsed = ElapsedSimTime - FireStartDelaySeconds;
 
 	// 알람 발령
-	if (!bAlarmFired && FireElapsed >= AlarmTriggerOffsetSeconds)
+	if (!bAlarmFired && AlarmTriggerOffsetSeconds >= 0.f && FireElapsed >= AlarmTriggerOffsetSeconds)
 	{
 		if (CommSystem)
 		{
@@ -859,6 +944,13 @@ bool AYUFSSimulationController::InitializeRunSeed()
 		CurrentRunSeed = FixedRandomSeed;
 	}
 
+	EverydayStepAccumulator = 0.0;
+	RegisteredNPCs.RemoveAll([](const AYUFSEvacuationNPC* NPC) { return !IsValid(NPC); });
+	// Canonicalize missing/duplicate ID assignment before initializing random streams.
+	RegisteredNPCs.Sort([](const AYUFSEvacuationNPC& A, const AYUFSEvacuationNPC& B)
+	{
+		return A.GetPathName() < B.GetPathName();
+	});
 	FMath::RandInit(CurrentRunSeed);
 	TSet<int32> UsedIds;
 	int32 NextId = 0;
@@ -876,6 +968,15 @@ bool AYUFSSimulationController::InitializeRunSeed()
 
 	// 재현으로 위치를 되돌린 경우 그 값을, 아니면 레벨에 배치된 현재 값을 이번 회차의
 	// "시작 시점" 스냅샷으로 캡처합니다. BuildRunResult()가 이걸 그대로 결과에 담습니다.
+	RegisteredNPCs.Sort([](const AYUFSEvacuationNPC& A, const AYUFSEvacuationNPC& B)
+	{
+		return A.GetStableNPCId() < B.GetStableNPCId();
+	});
+	for (auto* NPC : RegisteredNPCs)
+	{
+		NPC->AddTickPrerequisiteActor(this);
+	}
+
 	CaptureInitialNPCTransforms();
 	return true;
 }
@@ -1070,8 +1171,8 @@ void AYUFSSimulationController::SeekTimelineBySeconds(float FireElapsedSeconds)
 	}
 
 	TimelineRecorder->SeekToFireTime(FireElapsedSeconds, RegisteredNPCs);
-	LiveEvacuatedCount = TimelineRecorder->GetCurrentEvacuatedCount();
-	LiveIncapacitatedCount = TimelineRecorder->GetCurrentIncapacitatedCount();
+	// Historical counters already come from GetDisplayStats(). Seeking must not
+	// overwrite the completed run's authoritative live totals.
 }
 
 void AYUFSSimulationController::SeekTimelineByNormalizedValue(float NormalizedValue)

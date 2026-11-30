@@ -18,6 +18,7 @@
 #include "Core/YUFSExperienceLogger.h"
 #include "Core/YUFSObservation.h"
 #include "Debug/YUFSNPCDebugComponent.h"
+#include "Fire/YUFSInteractionDoor.h"
 #include "EngineUtils.h"
 #include "Fire/YUFSBinaryManager.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -32,10 +33,12 @@
 #include "NPC/Decision/YUFSIntentComponent.h"
 #include "NPC/Cognition/YUFSHumanCognitionComponent.h"
 #include "NPC/Integration/YUFSTeamIntegrationComponent.h"
+#include "NPC/Integration/YUFSBelongingsProp.h"
 #include "NPC/Integration/YUFSNpcSuppressionComponent.h"
 #include "NPC/Integration/YUFSNpcEnvironmentInteraction.h"
 #include "NPC/Tasks/YUFSActionTaskComponent.h"
 #include "Perception/YUFSNPCPerceptionComponent.h"
+#include "Simulation/YUFSGameInstance.h"
 #include "Simulation/YUFSSimulationController.h"
 #include "Social/YUFSSocialInfluenceComponent.h"
 #include "Misc/Crc.h"
@@ -112,6 +115,17 @@ void AYUFSEvacuationNPC::BeginPlay()
 		}
 	}
 	MLPolicy.SetFallbackRandomSource(&DeterministicRng);
+	// 메뉴에서 시나리오를 실행한 경우 선택한 정책을 따른다. 메뉴 없이 들어온 PIE는
+	// 기존처럼 Saved 아래 최신 ONNX 모델을 자동 탐색한다.
+	if (const UYUFSGameInstance* GI = GetGameInstance<UYUFSGameInstance>(); GI && GI->bHasActiveScenario)
+	{
+		const bool bUseOnnx = GI->ActiveScenario.PolicyType == EYUFSScenarioPolicy::ML;
+		MLPolicy.SetForceRuleBased(!bUseOnnx);
+		if (bUseOnnx)
+		{
+			MLPolicy.LoadModel(GI->ActiveScenario.OnnxModelPath);
+		}
+	}
 	if (ActionAnimationComp && !bUseExternalMotionDriver)
 	{
 		ActionAnimationComp->Initialize(GetMesh(), StableNPCId);
@@ -127,6 +141,7 @@ void AYUFSEvacuationNPC::BeginPlay()
 	if (AYUFSEmergencyCommSystem* CommSystem = Cast<AYUFSEmergencyCommSystem>(
 		UGameplayStatics::GetActorOfClass(GetWorld(), AYUFSEmergencyCommSystem::StaticClass())))
 	{
+		EmergencyCommSource = CommSystem;
 		CommSystem->OnEmergencyComm.AddDynamic(this, &AYUFSEvacuationNPC::OnCommReceived);
 	}
 
@@ -145,6 +160,8 @@ void AYUFSEvacuationNPC::BeginPlay()
 	// capsules, so a longer wait before Start would change the next run's origin.
 	if (SimulationController && !SimulationController->IsNPCActivityEnabled())
 	{
+		if (SimulationController->GetCurrentPhase() == ESimPhase::WaitingToStart)
+			SetPreStartMovementHeld(true);
 		if (UCharacterMovementComponent* Mv = GetCharacterMovement())
 		{
 			Mv->StopMovementImmediately();
@@ -170,6 +187,8 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 	// Start 버튼을 누르기 전과 일시정지/관찰 모드에서는 모든 이동을 멈춘다.
 	if (SimulationController && !SimulationController->IsNPCActivityEnabled())
 	{
+		if (SimulationController->GetCurrentPhase() == ESimPhase::WaitingToStart)
+			SetPreStartMovementHeld(true);
 		StopEverydayBehavior();
 		// A pause preserves an interaction; leaving the live episode releases it.
 		if (SimulationController->GetCurrentPhase() != ESimPhase::FireActive)
@@ -190,6 +209,7 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 		}
 		return;
 	}
+	SetPreStartMovementHeld(false);
 	if (ExitKnowledge) ExitKnowledge->UpdateKnowledge(DeltaTime);
 	if (SuppressionComp && SuppressionComp->IsVisualPresentationActive()
 		&& (!SimulationController || !SimulationController->IsNPCSimulationEnabled()))
@@ -206,7 +226,7 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 		if (!bInteractionPreviewControlled
 			&& Phase == ESimPhase::FireStartDelay)
 		{
-			TickEverydayBehavior(DeltaTime);
+			// Everyday motion was advanced by the simulation controller.
 			UpdateActionAnimation();
 			return;
 		}
@@ -216,6 +236,11 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 	{
 		StopEverydayBehavior();
 		EnvironmentInteraction->Observe(DeltaTime);
+		if (EnvironmentInteraction->YieldDoorwaySpace(DeltaTime, GetCurrentSimFrame()))
+		{
+			bInteractionHoldingPosition = true;
+			return;
+		}
 		FYUFSBehaviorDecision Preview;
 		Preview.Behavior = InteractionPreviewBehavior;
 		Preview.LegacyAction = InteractionPreviewBehavior == EYUFSHighLevelBehavior::AssistOther ? EYUFSAction::HelpOther
@@ -273,6 +298,7 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 	}
 
 	// ── Observation은 Tick당 한 번만 생성해 상태머신/정책/기록이 공유한다. ──
+	RefreshAlarmAudibility();
 	FYUFSNPCObservation CurrentObs{};
 	BuildObservation(CurrentObs);
 	ProcessTeamFeedback();
@@ -286,6 +312,7 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 		CurrentObs.RiskPerception = BehaviorSM->GetRiskPerception();
 		CurrentObs.SmokeExposureAccumulated = BehaviorSM->GetSmokeExposure();
 	}
+	UpdateFireAwarenessAudit();
 	if (UpdatePhysicalPosture())
 	{
 		// Do not carry a standing-eye sample into the next exposure step or route query.
@@ -311,15 +338,26 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 		}
 	}
 	UpdateEvidenceDecisionModel(DeltaTime, CurrentObs);
+	EvaluateBelongingsReturn(CurrentObs, DeltaTime);
 	if (SuppressionComp) SuppressionComp->Observe(DeltaTime, CurrentFrame, CurrentObs);
 	if (EnvironmentInteraction) EnvironmentInteraction->Observe(DeltaTime);
 	LiveObservation = CurrentObs;
 
+	// Clearing a moving door is a short reflex before locomotion/queue logic, not a policy action.
+	// All residents can make room; perception, risk and recording still run this tick.
+	const bool bMakingRoomForDoor = EnvironmentInteraction && EnvironmentInteraction->YieldDoorwaySpace(DeltaTime, CurrentFrame);
+	if (bMakingRoomForDoor)
+	{
+		StopEverydayBehavior();
+		bInteractionHoldingPosition = true;
+		if (LocalMovement) LocalMovement->Reset();
+	}
 	// 단서를 아직 인식하지 못했다면 평상시 산책을 유지한다.
-	if (BehaviorSM && BehaviorSM->GetCurrentState() == EYUFSBehaviorState::Normal
+	else if (BehaviorSM && BehaviorSM->GetCurrentState() == EYUFSBehaviorState::Normal
 		&& (!EnvironmentInteraction || !EnvironmentInteraction->IsReceivingContactAssistance()))
 	{
-		TickEverydayBehavior(DeltaTime);
+		bInteractionHoldingPosition = false;
+		if (!SimulationController) TickEverydayBehavior(DeltaTime);
 	}
 	else
 	{
@@ -379,7 +417,14 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 	TransitionLogAccumulator += DeltaTime;
 	const float LogInterval = FMath::Max(TransitionLogIntervalSeconds, 0.1f);
 
-	if (!bHasPendingTransition)
+	if (IsReturningForBelongings())
+	{
+		// This one-off action isn't in the trained policy's action space. Do not
+		// record a backward movement as though it was the policy's forward escape.
+		bHasPendingTransition = false;
+		TransitionLogAccumulator = 0.f;
+	}
+	else if (!bHasPendingTransition)
 	{
 		// 첫 관찰값은 기준 상태로만 보관한다.
 		PrevObservation = CurrentObs;
@@ -407,6 +452,27 @@ void AYUFSEvacuationNPC::Tick(float DeltaTime)
 
 	UpdateActionAnimation();
 
+}
+
+void AYUFSEvacuationNPC::SetPreStartMovementHeld(bool bHeld)
+{
+	UCharacterMovementComponent* Movement = GetCharacterMovement();
+	if (!Movement || bHeld == bPreStartMovementHeld) return;
+	if (bHeld)
+	{
+		MovementModeBeforeStart = Movement->MovementMode;
+		CustomMovementModeBeforeStart = Movement->CustomMovementMode;
+		WalkSpeedBeforeStart = Movement->MaxWalkSpeed;
+	}
+	else
+	{
+		// Do not overwrite an explicit mode/speed installed by another driver.
+		// Falling/custom modes and component tick ownership survive this hold.
+		if (Movement->MovementMode == MOVE_None)
+			Movement->SetMovementMode(MovementModeBeforeStart, CustomMovementModeBeforeStart);
+		if (Movement->MaxWalkSpeed == 0.f) Movement->MaxWalkSpeed = WalkSpeedBeforeStart;
+	}
+	bPreStartMovementHeld = bHeld;
 }
 
 void AYUFSEvacuationNPC::DriveMovementToward(FVector Target, float DeltaTime)
@@ -445,6 +511,9 @@ void AYUFSEvacuationNPC::SetMovementSpeed(float Speed)
 
 void AYUFSEvacuationNPC::InitializeForRun(int32 RunSeed)
 {
+	bAlarmSounding = false;
+	bObservedPersistentAlarm = false;
+	FireAwarenessAudit = {};
 	if (StableNPCId == INDEX_NONE)
 	{
 		FString IdentityPath = GetPathName();
@@ -454,6 +523,13 @@ void AYUFSEvacuationNPC::InitializeForRun(int32 RunSeed)
 	}
 	ActiveProjectSeed = RunSeed;
 	DeterministicRng.Initialize(RunSeed, StableNPCId, ScenarioSeed);
+	// Independent draw: opting into forgotten belongings never shifts another behavior's RNG.
+	FRandomStream BelongingsRandom(static_cast<int32>(HashCombineFast(static_cast<uint32>(RunSeed), static_cast<uint32>(StableNPCId)) ^ 0x42cbe23du));
+	const float ReturnChance = BehaviorSM && BehaviorSM->Config ? BehaviorSM->Config->BelongingsReturnCandidateFraction : 0.f;
+	BelongingsReturn = BelongingsRandom.FRand() < FMath::Clamp(ReturnChance, 0.f, 1.f) ? EBelongingsReturn::Candidate : EBelongingsReturn::Done;
+	BelongingsReturnTarget = FVector::ZeroVector;
+	BelongingsReturnRemaining = BelongingsPathSafetyCountdown = BelongingsPickupElapsed = 0.f;
+	ResetPersonalBag(BelongingsReturn==EBelongingsReturn::Candidate);
 	if (SocialComp) SocialComp->ResetForRun();
 	MLPolicy.SetFallbackRandomSource(&DeterministicRng);
 	if (!bSeedDefaultsCaptured)
@@ -495,6 +571,9 @@ void AYUFSEvacuationNPC::InitializeForRun(int32 RunSeed)
 
 void AYUFSEvacuationNPC::InitializeEverydayBehaviorForRun(int32 RunSeed)
 {
+	ReleaseEverydayMovement();
+	EverydayPath.Reset();
+	EverydayWaypoint = 0;
 	// 전역 난수 소비 순서와 무관하도록 회차/NPC별 독립 스트림을 만든다.
 	uint32 MixedSeed = static_cast<uint32>(RunSeed);
 	MixedSeed ^= static_cast<uint32>(ScenarioSeed) + 0x9e3779b9u + (MixedSeed << 6) + (MixedSeed >> 2);
@@ -521,45 +600,97 @@ void AYUFSEvacuationNPC::InitializeEverydayBehaviorForRun(int32 RunSeed)
 	EverydayActivityTimer = EverydayRandomStream.FRandRange(MinIdle, MaxIdle);
 }
 
+void AYUFSEvacuationNPC::AcquireEverydayMovement()
+{
+	if (bEverydayOwnsMovement) return;
+	if (auto* Mv = GetCharacterMovement())
+	{
+		bEverydaySavedMovementTick = Mv->IsComponentTickEnabled();
+		bEverydaySavedAvoidance = Mv->bUseRVOAvoidance;
+		Mv->StopMovementImmediately();
+		Mv->SetAvoidanceEnabled(false);
+		Mv->SetComponentTickEnabled(false);
+		bEverydayOwnsMovement = true;
+	}
+}
+
+void AYUFSEvacuationNPC::ReleaseEverydayMovement()
+{
+	if (!bEverydayOwnsMovement) return;
+	if (auto* Mv = GetCharacterMovement())
+	{
+		Mv->StopMovementImmediately();
+		Mv->SetAvoidanceEnabled(bEverydaySavedAvoidance);
+		Mv->SetComponentTickEnabled(bEverydaySavedMovementTick);
+	}
+	bEverydayOwnsMovement = false;
+}
+
+void AYUFSEvacuationNPC::AdvanceEverydaySimulation(float StepSeconds)
+{
+	if (bLiveSimulationPaused || GetCurrentTerminalReason() != EYUFSTerminalReason::None
+		|| bTimelinePlaybackMode || bInteractionPreviewControlled || !SimulationController
+		|| !SimulationController->IsNPCActivityEnabled()) return;
+	SetPreStartMovementHeld(false);
+	if (BehaviorSM && BehaviorSM->GetCurrentState() == EYUFSBehaviorState::Normal
+		&& (!EnvironmentInteraction || !EnvironmentInteraction->IsReceivingContactAssistance())
+		&& (!SuppressionComp || !SuppressionComp->IsVisualPresentationActive()))
+		TickEverydayBehavior(StepSeconds);
+	else
+		StopEverydayBehavior();
+}
+
 void AYUFSEvacuationNPC::TickEverydayBehavior(float DeltaTime)
 {
-	AAIController* AI = Cast<AAIController>(GetController());
-	if (!bEnableEverydayBehavior || bUseExternalNavigationDriver || !AI)
+	if (!bEnableEverydayBehavior || bUseExternalNavigationDriver || !GetController())
 	{
 		StopEverydayBehavior();
 		return;
 	}
-
-	if (!bEverydayBehaviorActive)
-	{
-		bEverydayBehaviorActive = true;
-		EverydayLookAnchorYaw = GetActorRotation().Yaw;
-		EverydayLookElapsed = 0.f;
-	}
-	if (UCharacterMovementComponent* Mv = GetCharacterMovement())
-	{
-		if (Mv->MovementMode == MOVE_None) Mv->SetMovementMode(MOVE_Walking);
-		Mv->MaxWalkSpeed = FMath::Max(1.f, EverydayWalkSpeedCmPerSecond);
-	}
-
+	AcquireEverydayMovement();
+	bEverydayBehaviorActive = true;
+	auto* Mv = GetCharacterMovement();
+	if (!Mv) return;
+	if (Mv->MovementMode == MOVE_None) Mv->SetMovementMode(MOVE_Walking);
+	Mv->MaxWalkSpeed = FMath::Max(1.f, EverydayWalkSpeedCmPerSecond);
 	EverydayActivityTimer -= DeltaTime;
 	if (bEverydayRoaming)
 	{
-		const float AcceptanceRadius = FMath::Max(10.f, EverydayDestinationAcceptanceRadiusCm);
-		if (FVector::DistSquared2D(GetActorLocation(), EverydayDestination) <= FMath::Square(AcceptanceRadius)
-			|| EverydayActivityTimer <= 0.f || AI->GetMoveStatus() != EPathFollowingStatus::Moving)
+		// Follow the saved NavMesh corridor without asynchronous path-following or RVO.
+		// CharacterMovement still handles floors, steps and physical capsule collision.
+		const FVector Feet = GetNavAgentLocation();
+		while (EverydayPath.IsValidIndex(EverydayWaypoint)
+			&& FVector::DistSquared2D(Feet, EverydayPath[EverydayWaypoint]) <= FMath::Square(10.f))
+			++EverydayWaypoint;
+		if (!EverydayPath.IsValidIndex(EverydayWaypoint) || EverydayActivityTimer <= 0.f
+			|| FVector::DistSquared2D(Feet, EverydayDestination) <= FMath::Square(FMath::Max(10.f, EverydayDestinationAcceptanceRadiusCm)))
 		{
+			const float Overshoot = FMath::Min(0.f, EverydayActivityTimer);
 			BeginEverydayIdle();
+			EverydayActivityTimer += Overshoot;
 		}
-		return;
+		else
+		{
+			const FVector ToPoint = EverydayPath[EverydayWaypoint] - Feet;
+			Mv->MaxWalkSpeed = FMath::Min(Mv->MaxWalkSpeed, float(ToPoint.Size2D()) / DeltaTime);
+			AddMovementInput(ToPoint.GetSafeNormal2D());
+		}
 	}
-
-	// 쉬는 동안 고개를 천천히 움직인다.
-	EverydayLookElapsed += DeltaTime;
-	FRotator Rotation = GetActorRotation();
-	Rotation.Yaw = EverydayLookAnchorYaw + FMath::Sin(EverydayLookElapsed * 0.9f) * 18.f;
-	SetActorRotation(Rotation);
-	if (EverydayActivityTimer <= 0.f) ChooseNextEverydayActivity();
+	else
+	{
+		EverydayLookElapsed += DeltaTime;
+		FRotator Rotation = GetActorRotation();
+		Rotation.Yaw = EverydayLookAnchorYaw + FMath::Sin(EverydayLookElapsed * 0.9f) * 18.f;
+		SetActorRotation(Rotation);
+		if (EverydayActivityTimer <= 0.f)
+		{
+			const float Overshoot = EverydayActivityTimer;
+			ChooseNextEverydayActivity();
+			EverydayActivityTimer += Overshoot;
+		}
+	}
+	// Automatic component tick is disabled while this controller owns movement.
+	Mv->TickComponent(DeltaTime, LEVELTICK_All, nullptr);
 }
 
 void AYUFSEvacuationNPC::ChooseNextEverydayActivity()
@@ -604,6 +735,8 @@ void AYUFSEvacuationNPC::ChooseNextEverydayActivity()
 			GetWorld(), GetActorLocation(), Candidate.Location, this);
 		if (Path && Path->IsValid() && !Path->IsPartial())
 		{
+			EverydayPath = Path->PathPoints;
+			EverydayWaypoint = 1;
 			bFoundDestination = true;
 			break;
 		}
@@ -615,13 +748,6 @@ void AYUFSEvacuationNPC::ChooseNextEverydayActivity()
 	}
 
 	EverydayDestination = Candidate.Location;
-	const EPathFollowingRequestResult::Type Result = AI->MoveToLocation(
-		EverydayDestination, FMath::Max(10.f, EverydayDestinationAcceptanceRadiusCm));
-	if (Result == EPathFollowingRequestResult::Failed)
-	{
-		BeginEverydayIdle();
-		return;
-	}
 	bEverydayRoaming = true;
 	EverydayActivityTimer = FMath::Max(1.f, EverydayMaxRoamSeconds);
 	CurrentNavTarget = EverydayDestination;
@@ -651,6 +777,8 @@ void AYUFSEvacuationNPC::BeginEverydayIdle()
 
 void AYUFSEvacuationNPC::StopEverydayBehavior()
 {
+	ReleaseEverydayMovement();
+	EverydayPath.Reset();
 	if (!bEverydayBehaviorActive && !bEverydayRoaming) return;
 	if (AAIController* AI = Cast<AAIController>(GetController())) AI->StopMovement();
 	if (UCharacterMovementComponent* Mv = GetCharacterMovement()) Mv->StopMovementImmediately();
@@ -698,11 +826,14 @@ void AYUFSEvacuationNPC::UpdateStuckDetection(float DeltaTime)
 
 void AYUFSEvacuationNPC::OnCommReceived(EYUFSCommType CommType, FVector SourceLocation, float EffectiveRadius, FVector GuidanceTarget)
 {
-	if (FVector::DistSquared(GetActorLocation(), SourceLocation) > EffectiveRadius * EffectiveRadius) return;
+	if (EffectiveRadius <= 0.f || FVector::DistSquared(GetActorLocation(), SourceLocation) > FMath::Square(EffectiveRadius)) return;
 
 	switch (CommType)
 	{
 	case EYUFSCommType::AlarmOnly:
+		if (const auto* Source = EmergencyCommSource.Get(); Source && Source->IsAlarmActive())
+			bObservedPersistentAlarm = true;
+		if (bAlarmSounding) break;
 		bAlarmSounding = true;
 		if (BehaviorSM) BehaviorSM->OnAlarmReceived();
 		break;
@@ -723,6 +854,58 @@ void AYUFSEvacuationNPC::OnCommReceived(EYUFSCommType CommType, FVector SourceLo
 	}
 }
 
+void AYUFSEvacuationNPC::RefreshAlarmAudibility()
+{
+	const AYUFSEmergencyCommSystem* Source = EmergencyCommSource.Get();
+	const bool bActive = Source && Source->IsAlarmActive();
+	// Preserve explicit one-shot Blueprint/test notifications when no sustained alarm was active.
+	if (bActive || bObservedPersistentAlarm)
+	{
+		const bool bAudible = bActive && Source->IsAlarmAudibleAt(GetActorLocation());
+		if (bAudible && !bAlarmSounding && BehaviorSM) BehaviorSM->OnAlarmReceived();
+		bAlarmSounding = bAudible;
+	}
+	bObservedPersistentAlarm = bActive;
+}
+
+void AYUFSEvacuationNPC::UpdateFireAwarenessAudit()
+{
+	if (!BehaviorSM || !IsValid(SimulationController)) return;
+	const float Now = SimulationController->GetElapsedTime();
+	const EYUFSEvacuationCue Cue = BehaviorSM->GetDecisionCue();
+	const bool bHasCue = Cue != EYUFSEvacuationCue::None || bAlarmSounding;
+	static const bool bLog = FParse::Param(FCommandLine::Get(), TEXT("YUFSFireAwarenessAudit"));
+	auto Mark = [this, Now, Cue](float& At, const TCHAR* Event)
+	{
+		if (At >= 0.f) return;
+		At = Now;
+		if (bLog)
+			UE_LOG(LogTemp, Display, TEXT("[FireAwareness] npc=%s id=%d t=%.3f event=%s firstCue=%s cue=%s alarm=%d frame=%d position=%s risk=%.3f selfSample=%d smoke=%.3f/%.3f/%.3f"),
+				*GetName(), StableNPCId, Now, Event, *FireAwarenessAudit.FirstCue.ToString(),
+				*StaticEnum<EYUFSEvacuationCue>()->GetNameStringByValue(int64(Cue)), bAlarmSounding, GetCurrentSimFrame(),
+				*GetActorLocation().ToCompactString(), BehaviorSM->GetRiskPerception(),
+				PerceptionComp && PerceptionComp->HasHazardSample(),
+				PerceptionComp ? PerceptionComp->GetSmokeDensity() : 0.f,
+				PerceptionComp ? PerceptionComp->GetSmokeInFrontNormalized() : 0.f,
+				PerceptionComp ? PerceptionComp->GetSmokeAboveNormalized() : 0.f);
+	};
+	if (bHasCue && FireAwarenessAudit.FirstCueAt < 0.f)
+	{
+		const auto EffectiveCue = Cue == EYUFSEvacuationCue::None ? EYUFSEvacuationCue::Alarm : Cue;
+		FireAwarenessAudit.FirstCue = FName(*StaticEnum<EYUFSEvacuationCue>()->GetNameStringByValue(int64(EffectiveCue)));
+		Mark(FireAwarenessAudit.FirstCueAt, TEXT("FirstCue"));
+	}
+	if (Cue != EYUFSEvacuationCue::None && Cue != EYUFSEvacuationCue::Alarm)
+		Mark(FireAwarenessAudit.FirstCorroborationAt, TEXT("AdditionalEvidence"));
+	if (BehaviorSM->HasCommittedToEvacuation())
+		Mark(FireAwarenessAudit.CommittedAt, TEXT("Committed"));
+	const EYUFSBehaviorState State = BehaviorSM->GetCurrentState();
+	if ((State == EYUFSBehaviorState::Evacuating || State == EYUFSBehaviorState::Crawling)
+		&& Navigator && Navigator->IsFollowingPath() && !IsInteractionHoldingPosition()
+		&& !(SuppressionComp && SuppressionComp->IsActive()) && GetVelocity().SizeSquared2D() > FMath::Square(10.0))
+		Mark(FireAwarenessAudit.FirstEvacMovementAt, TEXT("EvacMovement"));
+}
+
 int32 AYUFSEvacuationNPC::GetCurrentSimFrame() const
 {
 	return BinaryManager ? BinaryManager->GetCurrentFrame() : 0;
@@ -731,7 +914,7 @@ int32 AYUFSEvacuationNPC::GetCurrentSimFrame() const
 void AYUFSEvacuationNPC::BuildObservation(FYUFSNPCObservation& Out) const
 {
 	Out = FYUFSNPCObservation{};
-	if (!PerceptionComp || !BehaviorSM || !SocialComp || !Navigator || !LevelDataMgr) return;
+	if (!PerceptionComp || !BehaviorSM || !SocialComp || !Navigator) return;
 
 	Out.SmokeDensityAtSelf      = PerceptionComp->GetSmokeDensity();
 	Out.TemperatureAtSelf       = PerceptionComp->GetTemperature();
@@ -862,7 +1045,9 @@ FString AYUFSEvacuationNPC::GetHazardAudit() const
 		+ FString::Printf(TEXT(" sightCm=%.2f sightTransmission=%.4f sightDataComplete=%d"),
 			Sense ? Sense->GetCenterVisibleDistanceCm() : 0.f, Sense ? Sense->GetCenterSightTransmission() : 0.f,
 			Sense && Sense->HasCompleteCenterSightData())
-		+ TEXT(" ") + (ExitKnowledge ? ExitKnowledge->GetKnowledgeDiagnostics() : TEXT("knownExits=0"));
+		+ FString::Printf(TEXT(" bag=%s "), IsPickingUpBelongings() ? TEXT("Pickup")
+			: IsReturningForBelongings() ? TEXT("Returning") : TEXT("None"))
+		+ (ExitKnowledge ? ExitKnowledge->GetKnowledgeDiagnostics() : TEXT("knownExits=0"));
 }
 
 EYUFSTerminalReason AYUFSEvacuationNPC::GetCurrentTerminalReason() const
@@ -920,6 +1105,9 @@ FYUFSTimelineNPCSnapshot AYUFSEvacuationNPC::BuildTimelineSnapshot() const
 	Snapshot.PreActionCompletedCount = IntentComp ? IntentComp->GetPreActionCompletedCount() : 0;
 	Snapshot.PreActionTargetCount = IntentComp ? IntentComp->GetPreActionTargetCount() : 0;
 	Snapshot.bVisible = !IsHidden();
+	Snapshot.bHasPersonalBag = PersonalBag.IsValid() && (!PersonalBag->IsHidden() || bCarryingPersonalBag);
+	Snapshot.bCarryingPersonalBag = Snapshot.bHasPersonalBag && bCarryingPersonalBag;
+	Snapshot.PersonalBagFloor = PersonalBagFloor;
 	Snapshot.bEvacuated = false;
 	Snapshot.bIncapacitated = false;
 	Snapshot.bLowPosture = IsCrouched();
@@ -980,6 +1168,8 @@ void AYUFSEvacuationNPC::ApplyTimelineSnapshot(const FYUFSTimelineNPCSnapshot& S
 	{
 		SetActorHiddenInGame(bShouldBeHidden);
 	}
+	ApplyPersonalBagVisual(Snapshot.bHasPersonalBag,Snapshot.bCarryingPersonalBag,Snapshot.PersonalBagFloor,
+		!Snapshot.bCarryingPersonalBag || Snapshot.bVisible);
 
 	// A terminal body stays visible without becoming a live obstacle when seeking.
 	const bool bShouldCollide = Snapshot.bVisible && !Snapshot.bIncapacitated && !Snapshot.bEvacuated;
@@ -1037,7 +1227,11 @@ void AYUFSEvacuationNPC::SetTimelinePlaybackMode(bool bEnabled)
 		return;
 	}
 
-	if (bEnabled) SetLiveSimulationPaused(false);
+	if (bEnabled)
+	{
+		SetLiveSimulationPaused(false);
+		StopEverydayBehavior(); // Restore movement before saving replay state.
+	}
 	bTimelinePlaybackMode = bEnabled;
 	if (Navigator)
 	{
@@ -1139,6 +1333,9 @@ void AYUFSEvacuationNPC::SetTimelinePlaybackMode(bool bEnabled)
 
 void AYUFSEvacuationNPC::NotifyEpisodeFinished(EYUFSTerminalReason TerminalReason)
 {
+	FinishBelongingsReturn(TEXT("EpisodeFinished"));
+	if (TerminalReason==EYUFSTerminalReason::ReachedExit && bCarryingPersonalBag && PersonalBag.IsValid())
+		PersonalBag->SetActorHiddenInGame(true);
 	if (ExitKnowledge) ExitKnowledge->StopSearching();
 	if (SuppressionComp) SuppressionComp->ResetForEpisode();
 	ResetRetreatKnowledge();
@@ -1204,6 +1401,12 @@ void AYUFSEvacuationNPC::FlushLearningTransition(const FYUFSNPCObservation& Next
 void AYUFSEvacuationNPC::TickPolicy(float DeltaTime, const FYUFSNPCObservation& Observation)
 {
 	if (!BehaviorSM) return;
+	if (IsReturningForBelongings())
+	{
+		PublishTeamDirectives(Observation);
+		ExecuteCurrentAction(DeltaTime);
+		return;
+	}
 	MLPolicy.SetDataCollectionMode(bDataCollectionMode);
 	ActionHoldTimer += DeltaTime;
 	PolicyTickAccumulator += DeltaTime;
@@ -1277,6 +1480,8 @@ EYUFSAction AYUFSEvacuationNPC::ConstrainActionForIntent(EYUFSAction ProposedAct
 
 void AYUFSEvacuationNPC::OnActionChanged(EYUFSAction NewAction)
 {
+	if (Navigator && !bUseExternalNavigationDriver)
+		Navigator->SetSmokeCostOnlyForEvacuation(IsNavigationAction(NewAction) && NewAction!=EYUFSAction::HelpOther);
 	if (NewAction != EYUFSAction::EvacuateToNearestExit && NewAction != EYUFSAction::EvacuateToFamiliarExit
 		&& NewAction != EYUFSAction::FollowCrowd)
 	{
@@ -1336,7 +1541,8 @@ void AYUFSEvacuationNPC::UpdateActionAnimation(bool bForce)
 	const bool bLiveInteraction = !bTimelinePlaybackMode
 		&& (!SimulationController || SimulationController->IsNPCSimulationEnabled());
 	if (bLiveInteraction && EnvironmentInteraction
-		&& (EnvironmentInteraction->IsActive() || EnvironmentInteraction->IsReceivingContactAssistance())) return;
+		&& (EnvironmentInteraction->IsActive() || EnvironmentInteraction->IsPassingDoor() || EnvironmentInteraction->IsReceivingContactAssistance()
+			|| EnvironmentInteraction->IsYieldingDoorSpace())) return;
 	if (SuppressionComp && (SuppressionComp->IsActive() || SuppressionComp->IsVisualPresentationActive())) return;
 	if (bUseExternalMotionDriver || !ActionAnimationComp)
 	{
@@ -1347,6 +1553,8 @@ void AYUFSEvacuationNPC::UpdateActionAnimation(bool bForce)
 	EYUFSAction DisplayAction = bEverydayBehaviorActive && !bActionAnimationPreviewActive
 		? (GetVelocity().Size2D() > 5.f ? EYUFSAction::HelpOther : EYUFSAction::Idle)
 		: GetDisplayedAction();
+	if (IsReturningForBelongings() && !IsPickingUpBelongings() && !bActionAnimationPreviewActive)
+		DisplayAction = GetVelocity().Size2D() > 5.f ? EYUFSAction::HelpOther : EYUFSAction::Idle;
 	const bool bTrafficWaiting=LocalMovement && LocalMovement->IsDeliberatelyWaiting() && !LocalMovement->IsRecovering();
 	if (!bActionAnimationPreviewActive && ExitKnowledge && ExitKnowledge->IsSearchingForExit() && IsNavigationAction(DisplayAction))
 		DisplayAction=GetVelocity().Size2D()>5.f ? EYUFSAction::HelpOther : EYUFSAction::WaitForInfo;
@@ -1441,8 +1649,8 @@ void AYUFSEvacuationNPC::ExecuteCurrentAction(float DeltaTime)
 	}
 	if (EnvironmentInteraction && EnvironmentInteraction->Execute(DeltaTime, GetCurrentSimFrame()))
 	{
-		bInteractionHoldingPosition = true;
-		if (LocalMovement) LocalMovement->Reset();
+		bInteractionHoldingPosition = !EnvironmentInteraction->IsPassingDoor();
+		if (LocalMovement && bInteractionHoldingPosition) LocalMovement->Reset();
 		return;
 	}
 	if (EnvironmentInteraction && EnvironmentInteraction->NeedsMovement())
@@ -1451,6 +1659,7 @@ void AYUFSEvacuationNPC::ExecuteCurrentAction(float DeltaTime)
 		return;
 	}
 	if (bInteractionPreviewControlled) return;
+	if (DriveBelongingsReturn(DeltaTime)) return;
 	if (SuppressionComp && SuppressionComp->Execute(DeltaTime, GetCurrentSimFrame()))
 	{
 		bInteractionHoldingPosition = true;
@@ -1501,12 +1710,31 @@ void AYUFSEvacuationNPC::ExecuteCurrentAction(float DeltaTime)
 	case EYUFSAction::FollowCrowd:
 	case EYUFSAction::HelpOther:
 		{
+			const bool bEvacuationRoute=CurrentAction!=EYUFSAction::HelpOther;
+			if (Navigator && !bUseExternalNavigationDriver) Navigator->SetSmokeCostOnlyForEvacuation(bEvacuationRoute);
+			if (!bUseExternalNavigationDriver && LocalMovement && ExitKnowledge &&
+				(CurrentAction!=EYUFSAction::HelpOther && BehaviorSM->HasCommittedToEvacuation()))
+			{
+				if (LocalMovement->IsRecovering())
+				{
+					UpdateNavigationMovement(FVector::ZeroVector,DeltaTime,0.f,false,bEvacuationRoute);
+					break;
+				}
+				if (const auto* Portal=ExitKnowledge->GetPlannedSearchDoor();
+					Portal && Portal->IsPassageClear() && Portal->IsUserInReach(this)
+					&& LocalMovement->TryDoorwayPassage(*Portal,GetCurrentSimFrame()))
+				{
+					UE_LOG(LogTemp,Log,TEXT("[YUFS][Portal] %s crosses explored %s toward the corridor"),*GetName(),*Portal->GetName());
+					break;
+				}
+			}
 			FVector Target;
 			if (TryResolveNavigationTarget(CurrentAction,Target))
-				UpdateNavigationMovement(Target,DeltaTime,ExitKnowledge && ExitKnowledge->IsSearchingForExit()?ExitKnowledge->SearchWalkingSpeed:0.f,true);
+				UpdateNavigationMovement(Target,DeltaTime,ExitKnowledge && ExitKnowledge->IsSearchingForExit()
+					? ExitKnowledge->SearchWalkingSpeed*GetEvacuationTravelSpeedScale() : 0.f,true,bEvacuationRoute);
 			else
 			{
-				UpdateNavigationMovement(FVector::ZeroVector,DeltaTime);
+				UpdateNavigationMovement(FVector::ZeroVector,DeltaTime,0.f,false,bEvacuationRoute);
 				if (ExitKnowledge) ExitKnowledge->TickSearchLook(DeltaTime);
 			}
 		}
@@ -1535,8 +1763,7 @@ bool AYUFSEvacuationNPC::TryGetNearestKnownExit(FVector& OutExit) const
 	float Best = FLT_MAX;
 	for (const FVector& Exit : GetPersonallyKnownExitLocations())
 	{
-		const float* RetryAt = FailedExitUntil.Find(Exit);
-		if (RetryAt && *RetryAt > Now) continue;
+		if (IsExitRetryDeferred(Exit,Now)) continue;
 		if (Navigator->IsKnownLocationDangerous(Exit + FVector(0,0,120))) continue;
 		const float Distance = FVector::DistSquared(Exit, GetActorLocation());
 		if (Distance < Best) { Best = Distance; OutExit = Exit; }
@@ -1548,7 +1775,7 @@ void AYUFSEvacuationNPC::ResetRetreatKnowledge()
 {
 	bHasPreferredRetreat = false;
 	PreferredRetreatPath.Reset(); PreferredRetreatExit = FVector::ZeroVector;
-	PreferredRetreatExpiresAt = 0.f; FailedExitUntil.Reset();
+	PreferredRetreatExpiresAt = 0.f; FailedExitUntil.Reset(); DisconnectedExitOrigins.Reset();
 	LastRecordedNavigationFailure = MAX_uint32;
 }
 
@@ -1556,7 +1783,14 @@ void AYUFSEvacuationNPC::RememberFailedExit() const
 {
 	if (!Navigator || !LevelDataMgr) return;
 	const float Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
-	for (auto It = FailedExitUntil.CreateIterator(); It; ++It) if (It.Value() <= Now) It.RemoveCurrent();
+	for (auto It = FailedExitUntil.CreateIterator(); It; ++It)
+	{
+		if (!IsExitRetryDeferred(It.Key(),Now))
+		{
+			DisconnectedExitOrigins.Remove(It.Key());
+			It.RemoveCurrent();
+		}
+	}
 	if (Navigator->GetNavigationStatus() != EYUFSNavigationStatus::Failed
 		|| LastRecordedNavigationFailure == Navigator->GetRequestGeneration()) return;
 	LastRecordedNavigationFailure = Navigator->GetRequestGeneration();
@@ -1569,10 +1803,25 @@ void AYUFSEvacuationNPC::RememberFailedExit() const
 			FVector Oldest = FVector::ZeroVector; float Earliest = FLT_MAX;
 			for (const auto& Pair : FailedExitUntil) if (Pair.Value < Earliest) { Earliest = Pair.Value; Oldest = Pair.Key; }
 			FailedExitUntil.Remove(Oldest);
+			DisconnectedExitOrigins.Remove(Oldest);
 		}
-		FailedExitUntil.Add(Exit, Now + 10.f);
+		const auto Failure=Navigator->GetLastFailure();
+		const bool bDisconnected=Failure==EYUFSNavigationFailure::PartialPath || Failure==EYUFSNavigationFailure::NoPath;
+		FailedExitUntil.Add(Exit, Now + (bDisconnected ? 24.f : 10.f));
+		if (bDisconnected) DisconnectedExitOrigins.Add(Exit,GetActorLocation());
+		else DisconnectedExitOrigins.Remove(Exit);
 		break;
 	}
+}
+
+bool AYUFSEvacuationNPC::IsExitRetryDeferred(FVector Exit,float Now) const
+{
+	const float* Until=FailedExitUntil.Find(Exit);
+	if (!Until || *Until<=Now) return false;
+	const FVector* Origin=DisconnectedExitOrigins.Find(Exit);
+	if (!Origin || *Until-Now>22.f) return true;
+	const FVector Current=GetActorLocation();
+	return FMath::Abs(Current.Z-Origin->Z)<145.f && FVector::DistSquared2D(Current,*Origin)<FMath::Square(420.f);
 }
 
 bool AYUFSEvacuationNPC::TryGetPreferredRetreat(FVector& OutExit) const
@@ -1622,6 +1871,7 @@ void AYUFSEvacuationNPC::ResumeEvacuationAfterSuppression(bool bRetreatReachable
 		PreferredRetreatExpiresAt = (GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f) + 60.f;
 		bHasPreferredRetreat = true;
 		FailedExitUntil.Remove(RetreatExit);
+		DisconnectedExitOrigins.Remove(RetreatExit);
 		Navigator->ClearPath(); // Any previous approach must not invalidate the handed-off exit preference.
 	}
 	if (TeamIntegrationComp)
@@ -1659,8 +1909,7 @@ bool AYUFSEvacuationNPC::TryResolveNavigationTarget(EYUFSAction Action,FVector& 
     const float Now=GetWorld()?GetWorld()->GetTimeSeconds():0.f;
     auto Available=[this,Now](const FVector& Exit)
     {
-        const float* Until=FailedExitUntil.Find(Exit);
-        return (!Until || *Until<=Now) && !Navigator->IsKnownLocationDangerous(Exit+FVector(0,0,Navigator->GetHazardSettings().SampleHeightCm));
+        return !IsExitRetryDeferred(Exit,Now) && !Navigator->IsKnownEvacuationLocationBlocked(Exit+FVector(0,0,Navigator->GetEvacuationHazardSettings().SampleHeightCm));
     };
     bool Found=false;
     switch (Action)
@@ -1684,8 +1933,38 @@ bool AYUFSEvacuationNPC::TryResolveNavigationTarget(EYUFSAction Action,FVector& 
         return false;
     default:return false;
     }
+    if (!bHasPreferredRetreat)
+        Found = TryPreferNearbyExit(Navigator->GetPerceivedHazardSnapshot(GetCurrentSimFrame()), Found, Out) || Found;
     if (Found) { if (ExitKnowledge) ExitKnowledge->StopSearching();return true; }
     return ExitKnowledge && ExitKnowledge->TryGetSearchTarget(Out);
+}
+
+bool AYUFSEvacuationNPC::TryPreferNearbyExit(const FYUFSHazardSnapshot& Snapshot, bool bHasTarget, FVector& InOutTarget) const
+{
+    if (!Navigator || !LocalMovement || Snapshot.Status != EYUFSHazardDataStatus::Ready) return false;
+    const FVector Feet = GetActorLocation() - FVector(0, 0, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+    const auto Settings = Navigator->GetEvacuationHazardSettings();
+    const float Now = GetWorld()->GetTimeSeconds();
+    double BestDistanceSq = FMath::Square(600.0);
+    if (bHasTarget) BestDistanceSq = FMath::Min(BestDistanceSq, FVector::DistSquared(Feet, InOutTarget));
+    bool bFound = false;
+    for (const FVector& Exit : GetPersonallyKnownExitLocations())
+    {
+        const double DistanceSq = FVector::DistSquared(Feet, Exit);
+        if (DistanceSq >= BestDistanceSq || IsExitRetryDeferred(Exit,Now)
+            || FMath::Abs(Feet.Z - Exit.Z) > GetCharacterMovement()->MaxStepHeight + 3.f) continue;
+        const auto Approach = Snapshot.ScorePath({Feet, Exit}, Settings);
+        const auto AtExit = Snapshot.ScorePath({Exit, Exit}, Settings);
+        if (Approach.bUnsafeAhead || Approach.OutsideSamples > 0 || AtExit.MaxHeat >= Settings.BlockHeat) continue;
+        // A proximity shortcut must not override a planned route in favour of dense smoke.
+        if (bHasTarget && FMath::Max(Approach.MaxSmoke,AtExit.MaxSmoke)>=Settings.BlockSmoke) continue;
+        // Existing local traffic rules still own who can physically advance through the queue.
+        if (!LocalMovement->IsPhysicalCorridorClear(Exit, true)) continue;
+        BestDistanceSq = DistanceSq;
+        InOutTarget = Exit;
+        bFound = true;
+    }
+    return bFound;
 }
 
 bool AYUFSEvacuationNPC::IsNavigationAction(EYUFSAction Action)
@@ -1713,8 +1992,7 @@ bool AYUFSEvacuationNPC::TryChooseKnownExit(FVector& Out) const
     float Score=FLT_MAX;
     for (const FVector& Exit:GetPersonallyKnownExitLocations())
     {
-        const float* RetryAt=FailedExitUntil.Find(Exit);
-        if (RetryAt && *RetryAt>Now) continue;
+        if (IsExitRetryDeferred(Exit,Now)) continue;
         const auto Risk=Snapshot.Sample(Exit+FVector(0,0,Navigator->GetHazardSettings().SampleHeightCm));
         const float Cost=FVector::Dist(GetActorLocation(),Exit)*(1.f+20.f*Risk.Smoke+40.f*Risk.Heat);
         if (Cost<Score) { Score=Cost;Out=Exit; }
@@ -1777,6 +2055,25 @@ void AYUFSEvacuationNPC::PublishTeamDirectives(const FYUFSNPCObservation& Observ
 	{
 		return;
 	}
+	if (IsReturningForBelongings())
+	{
+		auto Opportunities = TeamIntegrationComp->GetInteractionOpportunities();
+		if (Opportunities.BelongingsStableId != TEXT("PersonalBagReturn"))
+		{
+			Opportunities.BelongingsStableId = TEXT("PersonalBagReturn");
+			Opportunities.bBelongingsKnown = true;
+			Opportunities.BelongingsLocation = BelongingsReturnTarget;
+			++Opportunities.KnowledgeRevision;
+			TeamIntegrationComp->SubmitInteractionOpportunities(Opportunities);
+		}
+		FYUFSBehaviorDecision Bag;
+		Bag.Behavior = EYUFSHighLevelBehavior::RetrieveBelongings;
+		Bag.LegacyAction = IsPickingUpBelongings() ? EYUFSAction::GatherBelongings : EYUFSAction::HelpOther;
+		Bag.Reason = IsPickingUpBelongings() ? TEXT("PickingUpForgottenBag") : TEXT("ReturningForForgottenBag");
+		TeamIntegrationComp->PublishDecision(StableNPCId, Bag, GetCurrentIntent(), Observation.CurrentState,
+			BelongingsReturnTarget, bHasSafeExit, HumanCognitionComp ? HumanCognitionComp->GetCognitiveState() : FYUFSCognitiveState{});
+		return;
+	}
 
 	FYUFSBehaviorDecision FallbackDecision;
 	const FYUFSBehaviorDecision* Decision = bOptionalInteractionSelected
@@ -1813,6 +2110,208 @@ void AYUFSEvacuationNPC::PublishTeamDirectives(const FYUFSNPCObservation& Observ
 		DestinationHint,
 		bHasSafeExit,
 		Cognition,bHasDestination,ExitKnowledge && ExitKnowledge->IsSearchingForExit());
+}
+
+void AYUFSEvacuationNPC::ApplyPersonalBagVisual(bool bExists,bool bCarried,FVector Floor,bool bVisible)
+{
+	if (!bExists)
+	{
+		bCarryingPersonalBag=false;
+		if (PersonalBag.IsValid() && !PersonalBag->IsHidden()) PersonalBag->SetActorHiddenInGame(true);
+		return;
+	}
+	const float Yaw=float(static_cast<uint32>(StableNPCId)%360);
+	if (!PersonalBag.IsValid())
+	{
+		if (!GetWorld()) return;
+		FActorSpawnParameters Params;
+		Params.Owner=this;
+		Params.ObjectFlags|=RF_Transient;
+		Params.SpawnCollisionHandlingOverride=ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		PersonalBag=GetWorld()->SpawnActor<AYUFSBelongingsProp>(Floor,FRotator(0,Yaw,0),Params);
+	}
+	if (auto* Bag=PersonalBag.Get())
+	{
+		if (bCarried)
+		{
+			if (Bag->GetAttachParentActor()!=this)
+				Bag->CarryOn(*GetCapsuleComponent(),GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+		}
+		else if (Bag->GetAttachParentActor() || !Bag->GetActorLocation().Equals(Floor,.1))
+			Bag->PlaceOnFloor(Floor,Yaw);
+		PersonalBagFloor=Floor;
+		bCarryingPersonalBag=bCarried;
+		if (Bag->IsHidden()==bVisible) Bag->SetActorHiddenInGame(!bVisible);
+	}
+}
+
+void AYUFSEvacuationNPC::ResetPersonalBag(bool bCandidate)
+{
+	if (bCandidate && GetWorld())
+	{
+		const FVector Feet=SpawnLocation-FVector(0,0,GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+		const FCollisionObjectQueryParams Geometry(ECC_WorldStatic);
+		FCollisionQueryParams Query(SCENE_QUERY_STAT(PersonalBagPlacement),true,this);
+		for (const FVector& Offset : {GetActorRightVector()*46.,GetActorRightVector()*-46.,FVector::ZeroVector})
+		{
+			const FVector Candidate=Feet+Offset;
+			FHitResult Ground,Wall;
+			if (!GetWorld()->LineTraceSingleByObjectType(Ground,Candidate+FVector(0,0,38),
+				Candidate-FVector(0,0,52),Geometry,Query) || Ground.ImpactNormal.Z<.7f
+				|| FMath::Abs(Ground.ImpactPoint.Z-Feet.Z)>24.) continue;
+			if (!Offset.IsNearlyZero() && GetWorld()->LineTraceSingleByObjectType(Wall,Feet+FVector(0,0,21),
+				Ground.ImpactPoint+FVector(0,0,21),Geometry,Query)) continue;
+			ApplyPersonalBagVisual(true,false,Ground.ImpactPoint+FVector(0,0,.6),true);
+			return;
+		}
+	}
+	ApplyPersonalBagVisual(false,false,FVector::ZeroVector,false);
+}
+
+bool AYUFSEvacuationNPC::IsReturningForBelongings() const
+{
+	return BelongingsReturn == EBelongingsReturn::Returning || IsPickingUpBelongings();
+}
+
+bool AYUFSEvacuationNPC::IsPickingUpBelongings() const
+{
+	return BelongingsReturn == EBelongingsReturn::PickingUp;
+}
+
+bool AYUFSEvacuationNPC::IsBelongingsRouteAcceptable(const TArray<FVector>& Path) const
+{
+	if (!Navigator || Path.Num() < 2) return false;
+	const auto Field = Navigator->GetPerceivedHazardSnapshot(GetCurrentSimFrame());
+	if (Field.Status != EYUFSHazardDataStatus::Ready || !Field.Grid.IsValid()) return false;
+	const auto Score = Field.ScorePath(Path, Navigator->GetHazardSettings());
+	return Score.OutsideSamples == 0 && Score.MaxSmoke < .48f && Score.MaxHeat < .42f;
+}
+
+void AYUFSEvacuationNPC::EvaluateBelongingsReturn(const FYUFSNPCObservation& Observation, float DeltaTime)
+{
+	if (BelongingsReturn == EBelongingsReturn::Done || !BehaviorSM) return;
+	const auto State = BehaviorSM->GetCurrentState();
+	if (State == EYUFSBehaviorState::Preparing) { FinishBelongingsReturn(TEXT("AlreadyPrepared")); return; }
+	const bool bEligible = !bUseExternalNavigationDriver && !bInteractionPreviewControlled && !bTimelinePlaybackMode
+		&& State == EYUFSBehaviorState::Evacuating && !IsCrouched() && !IsHidden()
+		&& !Observation.bReceivedStaffGuidance && !Observation.bReceivedLiveAnnouncement
+		&& FMath::Max(Observation.NearbyHeat, Observation.TemperatureAtSelf) < .40f && Observation.SmokeDensityAtSelf < .30f;
+	if (IsReturningForBelongings())
+	{
+		if (!bEligible) { FinishBelongingsReturn(TEXT("HazardOrPriorityChanged")); return; }
+		BelongingsReturnRemaining -= DeltaTime;
+		if (BelongingsReturnRemaining <= 0.f) { FinishBelongingsReturn(TEXT("TimedOut")); return; }
+		if (Navigator->GetNavigationStatus() == EYUFSNavigationStatus::Failed)
+		{ FinishBelongingsReturn(TEXT("PathBlocked")); return; }
+		BelongingsPathSafetyCountdown -= DeltaTime;
+		if (BelongingsPathSafetyCountdown <= 0.f)
+		{
+			BelongingsPathSafetyCountdown = .30f;
+			const FVector Feet = GetActorLocation() - FVector(0, 0, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+			TArray<FVector> Remaining{Feet};
+			if (!IsPickingUpBelongings())
+			{
+				const auto& Path = Navigator->GetCurrentPathPoints();
+				for (int32 Index=Navigator->GetCurrentWaypointIndex(); Path.IsValidIndex(Index); ++Index) Remaining.Add(Path[Index]);
+			}
+			if (Remaining.Num() == 1) Remaining.Add(Feet); // A pending query must not imply a direct line through walls.
+			if (!IsBelongingsRouteAcceptable(Remaining)) FinishBelongingsReturn(TEXT("ReturnRouteBecameRisky"));
+		}
+		return;
+	}
+	if (State != EYUFSBehaviorState::Evacuating || !Navigator || !Navigator->IsFollowingPath()
+		|| !IsNavigationAction(CurrentAction) || CurrentAction == EYUFSAction::HelpOther
+		|| (ExitKnowledge && ExitKnowledge->IsSearchingForExit())) return;
+	const double Distance = FVector::Dist2D(GetActorLocation(),SpawnLocation);
+	if (Distance < 270.0) return;
+	// The thought occurs once, after actually leaving the remembered room. It is not retried until a safe-looking moment.
+	BelongingsReturn = EBelongingsReturn::Done;
+	if (!bEligible || Distance > 800.0 || FMath::Abs(GetActorLocation().Z-SpawnLocation.Z) > 95.0
+		|| (EnvironmentInteraction && (EnvironmentInteraction->IsActive() || EnvironmentInteraction->IsReceivingContactAssistance()))
+		|| (SuppressionComp && SuppressionComp->IsActive()) || GetCurrentTerminalReason() != EYUFSTerminalReason::None) return;
+	const float Half = GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+	const FVector Feet = GetActorLocation() - FVector(0,0,Half);
+	const FVector HomeFeet = PersonalBag.IsValid() && !PersonalBag->IsHidden() && !bCarryingPersonalBag
+		? PersonalBagFloor : SpawnLocation - FVector(0,0,Half);
+	auto* System = UNavigationSystemV1::GetCurrent(GetWorld());
+	FNavLocation Home;
+	if (!System || !System->ProjectPointToNavigation(HomeFeet,Home,FVector(55,55,75),&GetNavAgentPropertiesRef())
+		|| FMath::Abs(Home.Location.Z-HomeFeet.Z)>60.f) return;
+	const auto* Path = UNavigationSystemV1::FindPathToLocationSynchronously(GetWorld(),Feet,Home.Location,this);
+	if (!Path || !Path->IsValid() || Path->IsPartial() || Path->GetPathLength()>1000.f
+		|| Path->PathPoints.ContainsByPredicate([&](const FVector& Point) { return FMath::Abs(Point.Z-Home.Location.Z)>95.f; })
+		|| !IsBelongingsRouteAcceptable(Path->PathPoints)) return;
+	BelongingsReturnTarget = Home.Location;
+	BelongingsReturn = EBelongingsReturn::Returning;
+	BelongingsReturnRemaining = 10.f;
+	BelongingsPathSafetyCountdown = .3f;
+	BelongingsPickupElapsed = 0.f;
+	bHasPendingTransition = false;
+	bOptionalInteractionSelected = false;
+	ActiveInteractionDecision = FYUFSBehaviorDecision{};
+	Navigator->ClearPath();
+	CurrentNavTarget = FVector::ZeroVector;
+	if (LocalMovement) LocalMovement->Reset();
+	UE_LOG(LogTemp, Display, TEXT("[YUFS][Belongings] %s returning from=%s target=%s"),
+		*GetName(), *Feet.ToCompactString(), *BelongingsReturnTarget.ToCompactString());
+}
+
+bool AYUFSEvacuationNPC::DriveBelongingsReturn(float DeltaTime)
+{
+	if (!IsReturningForBelongings()) return false;
+	if (BelongingsReturn == EBelongingsReturn::Returning)
+	{
+		const FVector Feet = GetActorLocation() - FVector(0,0,GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+		if (FVector::DistSquared2D(Feet,BelongingsReturnTarget) > FMath::Square(90.f)
+			|| FMath::Abs(Feet.Z-BelongingsReturnTarget.Z)>55.f
+			|| !LocalMovement || !LocalMovement->IsPhysicalCorridorClear(BelongingsReturnTarget,true))
+		{
+			UpdateNavigationMovement(BelongingsReturnTarget,DeltaTime,225.f,true); // Strict: this is optional, not escape.
+			return true;
+		}
+		BelongingsReturn = EBelongingsReturn::PickingUp;
+		Navigator->ClearPath();
+		UE_LOG(LogTemp, Display, TEXT("[YUFS][Belongings] %s picking up at %s"), *GetName(), *Feet.ToCompactString());
+	}
+	bInteractionHoldingPosition = true;
+	GetCharacterMovement()->StopMovementImmediately();
+	const FVector Facing = (BelongingsReturnTarget-GetActorLocation()).GetSafeNormal2D();
+	if (!bUseExternalMotionDriver && !Facing.IsNearlyZero())
+		SetActorRotation(FMath::RInterpConstantTo(GetActorRotation(),Facing.Rotation(),DeltaTime,240.f));
+	BelongingsPickupElapsed += DeltaTime;
+	if (BelongingsPickupElapsed >= .85f)
+	{
+		if (PersonalBag.IsValid() && !PersonalBag->IsHidden())
+			ApplyPersonalBagVisual(true,true,PersonalBagFloor,true);
+		FinishBelongingsReturn(TEXT("BelongingsCollected"));
+		return false;
+	}
+	return true;
+}
+
+void AYUFSEvacuationNPC::FinishBelongingsReturn(FName Reason)
+{
+	const bool bWasReturning = IsReturningForBelongings();
+	BelongingsReturn = EBelongingsReturn::Done;
+	if (!bWasReturning) return;
+	bInteractionHoldingPosition = false;
+	if (Navigator) Navigator->ClearPath();
+	if (LocalMovement) LocalMovement->Reset();
+	if (ExitKnowledge) ExitKnowledge->StopSearching();
+	CurrentNavTarget = FVector::ZeroVector;
+	if (TeamIntegrationComp)
+	{
+		auto Opportunities = TeamIntegrationComp->GetInteractionOpportunities();
+		if (Opportunities.BelongingsStableId == TEXT("PersonalBagReturn"))
+		{
+			Opportunities.bBelongingsKnown = false;
+			Opportunities.BelongingsStableId = NAME_None;
+			Opportunities.BelongingsLocation = FVector::ZeroVector;
+			++Opportunities.KnowledgeRevision;
+			TeamIntegrationComp->SubmitInteractionOpportunities(Opportunities);
+		}
+	}
+	UE_LOG(LogTemp, Display, TEXT("[YUFS][Belongings] %s finished reason=%s"), *GetName(), *Reason.ToString());
 }
 
 bool AYUFSEvacuationNPC::RollSocialProbability(float Probability)
@@ -1932,11 +2431,17 @@ EYUFSIntent AYUFSEvacuationNPC::GetCurrentIntent() const
 	return BehaviorSM->HasCommittedToEvacuation() ? EYUFSIntent::CommitEvac : EYUFSIntent::Observe;
 }
 
+float AYUFSEvacuationNPC::GetEvacuationTravelSpeedScale() const
+{
+	return BehaviorSM && BehaviorSM->Config && BehaviorSM->GetCurrentState() == EYUFSBehaviorState::Evacuating && !IsCrouched()
+		? FMath::Clamp(BehaviorSM->Config->EvacuationTravelSpeedScale, .5f, 1.6f) : 1.f;
+}
+
 float AYUFSEvacuationNPC::GetDesiredWalkingSpeed() const
 {
 	if (BehaviorSM && BehaviorSM->IsIncapacitated()) return 0.f;
 	float Speed = BaseWalkSpeed * (BehaviorSM ? BehaviorSM->GetSpeedMultiplier() : 1.f)
-		* (SocialComp ? SocialComp->GetGroupSpeedMultiplier() : 1.f);
+		* (SocialComp ? SocialComp->GetGroupSpeedMultiplier() : 1.f) * GetEvacuationTravelSpeedScale();
 	if (BehaviorSM && (BehaviorSM->IsCrawling() || IsCrouched()) && BehaviorSM->Config)
 		Speed = FMath::Min(Speed, BehaviorSM->Config->CrawlSpeed);
 	return Speed;
@@ -2003,6 +2508,8 @@ void AYUFSEvacuationNPC::UpdateEvidenceDecisionModel(float DeltaTime, FYUFSNPCOb
 
 void AYUFSEvacuationNPC::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (auto* Bag=PersonalBag.Get()) Bag->Destroy();
+	PersonalBag.Reset();
 	if (SuppressionComp) SuppressionComp->Cancel(false);
 	if (EnvironmentInteraction) EnvironmentInteraction->Cancel();
 	if (Navigator) Navigator->ClearPath();
@@ -2015,15 +2522,27 @@ bool AYUFSEvacuationNPC::IsInteractionHoldingPosition() const
 	return bInteractionHoldingPosition;
 }
 
-void AYUFSEvacuationNPC::UpdateNavigationMovement(const FVector& Target, float DeltaTime, float SpeedCap, bool bAllowOrigin)
+void AYUFSEvacuationNPC::UpdateNavigationMovement(const FVector& Target, float DeltaTime, float SpeedCap, bool bAllowOrigin, bool bEvacuationRoute)
 {
 	if (bUseExternalNavigationDriver || !Navigator || !LocalMovement) return;
-	if ((!bAllowOrigin && Target.IsZero()) || Target.ContainsNaN())
+	Navigator->SetSmokeCostOnlyForEvacuation(bEvacuationRoute);
+	const int32 Frame = GetCurrentSimFrame();
+	if (SpeedCap > 0.f) GetCharacterMovement()->MaxWalkSpeed = FMath::Min(GetDesiredWalkingSpeed(), SpeedCap);
+	if (LocalMovement->TickRecovery(DeltaTime, Frame)) return;
+	const bool bNoTarget = (!bAllowOrigin && Target.IsZero()) || Target.ContainsNaN();
+	const FVector RejectedGoal = Navigator->GetRequestedDestination();
+	if (Navigator->IsWaitingForSaferPath() && (bNoTarget || Target.Equals(RejectedGoal, 100.f))
+		&& PerceptionComp && PerceptionComp->HasHazardSample()
+		&& (PerceptionComp->GetSmokeDensity() >= FMath::Max(0.1f, Navigator->SmokeBlockThreshold)
+			|| PerceptionComp->GetTemperature() >= Navigator->GetHazardSettings().BlockHeat))
+	{
+		if (LocalMovement->TryRecovery((RejectedGoal - GetActorLocation()).GetSafeNormal2D(), Frame, true)) return;
+	}
+	if (bNoTarget)
 	{
 		if (Target.IsZero() && Navigator->GetLastFailure() == EYUFSNavigationFailure::UnsafePath)
 		{
 			// All exits can be temporarily rejected. Preserve the refusal and its reassessment gate.
-			LocalMovement->Reset();
 			GetCharacterMovement()->StopMovementImmediately();
 			CurrentNavTarget = FVector::ZeroVector;
 			return;
@@ -2032,19 +2551,17 @@ void AYUFSEvacuationNPC::UpdateNavigationMovement(const FVector& Target, float D
 		GetCharacterMovement()->StopMovementImmediately();
 		return;
 	}
-	if (SpeedCap > 0.f) GetCharacterMovement()->MaxWalkSpeed = FMath::Min(GetDesiredWalkingSpeed(), SpeedCap);
-	if (LocalMovement->TickRecovery(DeltaTime, GetCurrentSimFrame())) return;
 	if (Navigator->GetLastFailure() == EYUFSNavigationFailure::StartOffNavMesh
-		&& LocalMovement->TryRecovery((Target - GetActorLocation()).GetSafeNormal2D(), GetCurrentSimFrame())) return;
+		&& LocalMovement->TryRecovery((Target - GetActorLocation()).GetSafeNormal2D(), Frame)) return;
 	// JJW requests cancel the previous async generation. Never restart an empty pending/failed path every frame.
 	if (Navigator->GetNavigationStatus() == EYUFSNavigationStatus::Idle
 		|| FVector::DistSquared(Target, CurrentNavTarget) > FMath::Square(100.f))
 	{
 		CurrentNavTarget = Target;
-		Navigator->RequestPathAsync(Target, GetCurrentSimFrame());
+		Navigator->RequestPathAsync(Target, Frame);
 	}
 	else if (Navigator->ShouldRetryPath())
-		Navigator->ReplanPath(GetCurrentSimFrame(), EYUFSRepathReason::Retry);
-	else Navigator->CheckAndReroute(GetCurrentSimFrame());
+		Navigator->ReplanPath(Frame, EYUFSRepathReason::Retry);
+	else Navigator->CheckAndReroute(Frame);
 	if (Navigator->IsFollowingPath()) DriveMovementToward(Target, DeltaTime);
 }

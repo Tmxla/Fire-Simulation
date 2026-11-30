@@ -20,8 +20,14 @@ struct FYUFSExitValidationTestAccess
     static EYUFSTerminalReason Terminal(AYUFSEvacuationNPC* NPC) { return NPC->GetCurrentTerminalReason(); }
     static FVector Choose(AYUFSEvacuationNPC* NPC) { return NPC->ChooseKnownExit(); }
     static void AvoidUntil(AYUFSEvacuationNPC* NPC, FVector Exit, float Until) { NPC->FailedExitUntil.Add(Exit, Until); }
+    static void AvoidFrom(AYUFSEvacuationNPC* NPC,FVector Exit,FVector Origin)
+    { NPC->FailedExitUntil.Add(Exit,24.f); NPC->DisconnectedExitOrigins.Add(Exit,Origin); }
+    static bool Deferred(const AYUFSEvacuationNPC* NPC,FVector Exit,float Time)
+    { return NPC->IsExitRetryDeferred(Exit,Time); }
     static void SetController(AYUFSEvacuationNPC* NPC,AYUFSSimulationController* Controller) { NPC->SimulationController=Controller; }
     static void SyncPosture(AYUFSEvacuationNPC* NPC) { NPC->UpdatePhysicalPosture(); }
+    static bool PreferNearby(AYUFSEvacuationNPC* NPC, const FYUFSHazardSnapshot& Field, FVector& Goal)
+    { return NPC->TryPreferNearbyExit(Field, true, Goal); }
 };
 
 namespace
@@ -80,6 +86,37 @@ bool FYUFSExitPhysicalGeometryTest::RunTest(const FString&)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FYUFSNearbyExitPreferenceTest,
+    "YUFS.NPC.Navigation.ExitValidation.NearbyKnownClearExitWins",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FYUFSNearbyExitPreferenceTest::RunTest(const FString&)
+{
+    FExitGeometryFixture F;
+    const FVector FarExit(550,0,0);
+    FVector Goal = FarExit;
+    auto Grid = MakeShared<FYUFSHazardGrid, ESPMode::ThreadSafe>();
+    Grid->Dimensions = FIntVector(40,20,16);
+    Grid->Density.Init(0, 40*20*16);
+    Grid->Temperature.Init(0, 40*20*16);
+    FYUFSHazardSnapshot Field;
+    Field.Status = EYUFSHazardDataStatus::Ready;
+    Field.Grid = Grid;
+    Field.GridToWorld = FTransform(FQuat::Identity, FVector(-200,-200,-20), FVector(20));
+    TestFalse(TEXT("Unseen exit does not override the existing goal"), FYUFSExitValidationTestAccess::PreferNearby(F.NPC, Field, Goal));
+    TestTrue(TEXT("NPC learns the nearby exit"), F.NPC->GetExitKnowledge()->RememberGuidedExit(FVector::ZeroVector, TEXT("Seen")));
+    TestTrue(TEXT("Nearby clear exit overrides the farther goal"), FYUFSExitValidationTestAccess::PreferNearby(F.NPC, Field, Goal));
+    TestEqual(TEXT("The selected goal is the supported near exit"), Goal, FVector::ZeroVector);
+
+    Goal = FarExit;
+    auto* Wall = F.Box(FVector(-40,0,150), FVector(5,180,150));
+    TestFalse(TEXT("An intervening wall prevents the shortcut"), FYUFSExitValidationTestAccess::PreferNearby(F.NPC, Field, Goal));
+    Wall->Destroy();
+    for (int32 Z=0; Z<16; ++Z) Grid->Density[(8*20+10)*16+Z] = 255; // x=-40..-20, exit cell still clear.
+    TestFalse(TEXT("Dense smoke on the approach prevents the shortcut"), FYUFSExitValidationTestAccess::PreferNearby(F.NPC, Field, Goal));
+    TestEqual(TEXT("Rejected shortcut preserves the original goal"), Goal, FarExit);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FYUFSExitFloorGeometryTest,
     "YUFS.NPC.Navigation.ExitValidation.FloorSeparationAndMissingSupport",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
@@ -126,6 +163,27 @@ bool FYUFSExitCrawlGeometryTest::RunTest(const FString&)
     FYUFSExitValidationTestAccess::SyncPosture(F.NPC);
     TestTrue(TEXT("Fixture uses the actual low collision shape"),F.NPC->IsCrouched());
     TestEqual(TEXT("A lowered body can use the supported clear approach"),FYUFSExitValidationTestAccess::Terminal(F.NPC),EYUFSTerminalReason::ReachedExit);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FYUFSExitSpatialRetryTest,
+    "YUFS.NPC.Navigation.ExitValidation.DisconnectedExitRetriesOnProgress",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FYUFSExitSpatialRetryTest::RunTest(const FString&)
+{
+    FExitGeometryFixture Fixture;
+    const FVector Goal(500,0,20), Origin=Fixture.NPC->GetActorLocation();
+    FYUFSExitValidationTestAccess::AvoidFrom(Fixture.NPC,Goal,Origin);
+    TestTrue(TEXT("An unchanged location does not resubmit a partial exit route"),
+        FYUFSExitValidationTestAccess::Deferred(Fixture.NPC,Goal,12.f));
+    Fixture.NPC->SetActorLocation(Origin+FVector(0,0,-200));
+    TestTrue(TEXT("Short initial cooldown still prevents resubmission churn"),
+        FYUFSExitValidationTestAccess::Deferred(Fixture.NPC,Goal,1.f));
+    TestFalse(TEXT("Moving down to a new floor allows early route reconsideration"),
+        FYUFSExitValidationTestAccess::Deferred(Fixture.NPC,Goal,3.f));
+    Fixture.NPC->SetActorLocation(Origin);
+    TestFalse(TEXT("Even without movement, a retry remains possible after bounded cooldown"),
+        FYUFSExitValidationTestAccess::Deferred(Fixture.NPC,Goal,25.f));
     return true;
 }
 

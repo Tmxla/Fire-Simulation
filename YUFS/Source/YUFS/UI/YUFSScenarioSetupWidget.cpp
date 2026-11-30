@@ -1,5 +1,6 @@
 #include "UI/YUFSScenarioSetupWidget.h"
 
+#include "Components/CheckBox.h"
 #include "Components/ComboBoxString.h"
 #include "Components/Image.h"
 #include "Components/TextBlock.h"
@@ -197,6 +198,11 @@ void UYUFSScenarioSetupWidget::SetNPCCount(int32 Count)
 void UYUFSScenarioSetupWidget::SetPolicyType(EYUFSScenarioPolicy Policy)
 {
 	WorkingConfig.PolicyType = Policy;
+	// 경로가 비어 있는 예전 설정에서도 ML 선택 시 검증에 막히지 않도록 기본 모델로 채웁니다.
+	if (Policy == EYUFSScenarioPolicy::ML && WorkingConfig.OnnxModelPath.IsEmpty())
+	{
+		WorkingConfig.OnnxModelPath = FYUFSScenarioConfig().OnnxModelPath;
+	}
 }
 
 void UYUFSScenarioSetupWidget::SetPlacementPreset(EYUFSPlacementPreset Preset)
@@ -236,6 +242,12 @@ bool UYUFSScenarioSetupWidget::ValidateConfig(FText& OutError) const
 
 void UYUFSScenarioSetupWidget::ConfirmAndLaunch()
 {
+	// Read the checkbox at launch so Blueprint defaults cannot override the selected policy.
+	if (const UCheckBox* PolicyCheck = Cast<UCheckBox>(GetWidgetFromName(TEXT("MlPolicyCheck"))))
+	{
+		SetPolicyType(PolicyCheck->IsChecked() ? EYUFSScenarioPolicy::ML : EYUFSScenarioPolicy::RuleBased);
+	}
+
 	FText Error;
 	if (!WorkingConfig.IsValid(Error))
 	{

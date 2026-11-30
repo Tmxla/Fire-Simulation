@@ -2,6 +2,7 @@
 #include "Components/ActorComponent.h"
 #include "YUFSLocalMovementComponent.generated.h"
 class AYUFSEvacuationNPC;
+class AYUFSInteractionDoor;
 UENUM(BlueprintType)
 enum class EYUFSLocalMovementState : uint8 { Following, Yielding, Recovering, Blocked };
 
@@ -15,7 +16,8 @@ public:
 	UYUFSLocalMovementComponent();
 	void Reset();
 	FVector ResolveDirection(FVector DesiredDirection, float Dt, int32 Frame);
-	bool TryRecovery(FVector DesiredDirection,int32 Frame);
+	bool TryRecovery(FVector DesiredDirection,int32 Frame,bool bSeekCleanerAir=false);
+	bool TryDoorwayPassage(const AYUFSInteractionDoor& Door,int32 Frame,double DestinationSide=0.0);
 	bool TickRecovery(float Dt,int32 Frame);
 	bool IsRecovering() const { return State==EYUFSLocalMovementState::Recovering; }
 	bool IsDeliberatelyWaiting() const { return State==EYUFSLocalMovementState::Yielding || IsRecovering() || (State==EYUFSLocalMovementState::Blocked && YieldingTo.IsValid()); }
@@ -34,7 +36,8 @@ public:
 	// A reserved route is not a moving trajectory while the person operates a door or gives assistance.
 	static bool IsMovingPeer(bool bFollowingPath, bool bInteractionHoldingPosition, bool bTrafficWaiting=false)
 	{ return bFollowingPath && !bInteractionHoldingPosition && !bTrafficWaiting; }
-	bool IsCandidateReachable(FVector CandidateFeet,int32 Frame,FVector& ProjectedFeet) const;
+	bool IsCandidateReachable(FVector CandidateFeet,int32 Frame,FVector& ProjectedFeet,
+		const AYUFSInteractionDoor* ClearanceDoor=nullptr) const;
 	// Ignore peers only for exit-area classification; actual recovery always includes body collisions.
 	bool IsPhysicalCorridorClear(FVector TargetFeet, bool bIgnorePeerNPCs=false, FVector* OutSupportedFloor=nullptr) const;
 private:
@@ -42,6 +45,11 @@ private:
 	int32 SelectRecoverySpace(const TArray<FVector>& ReachableCandidates,FVector Desired) const;
 	static uint32 GetTrafficPriorityId(const AYUFSEvacuationNPC* NPC);
 	void SetState(EYUFSLocalMovementState NewState);
+	void BeginRecovery(AYUFSEvacuationNPC& NPC,const FVector& Target);
+	bool TryAroundOpenLeaf(const AYUFSInteractionDoor& Door,const FVector& Desired,int32 Frame);
+	TOptional<FVector> DoorwayFollowThrough;
+	TWeakObjectPtr<const AYUFSInteractionDoor> DoorwayRecoveryDoor;
+	bool bDoorwayRecovery=false;
 	TWeakObjectPtr<AYUFSEvacuationNPC> YieldingTo;
 	EYUFSLocalMovementState State=EYUFSLocalMovementState::Following;
 	FVector RecoveryTarget=FVector::ZeroVector;
